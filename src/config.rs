@@ -388,16 +388,17 @@ mod tests {
     fn get_all_example_config() -> Result<Vec<PathBuf>> {
         Ok(list_config_files("./examples")?
             .into_iter()
-            .filter(|x| x.ends_with(".toml"))
+            .filter(|x| x.extension().is_some_and(|e| e == "toml"))
             .collect())
     }
 
     #[test]
     fn test_example_config() -> Result<()> {
         let paths = get_all_example_config()?;
+        assert!(!paths.is_empty(), "No example configs found");
         for p in paths {
-            let s = fs::read_to_string(p)?;
-            Config::from_str(&s)?;
+            let s = fs::read_to_string(&p)?;
+            Config::from_str(&s).with_context(|| format!("{:?} is invalid", p))?;
         }
         Ok(())
     }
