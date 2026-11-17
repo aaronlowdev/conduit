@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>conduit management API</title>
+  <!-- Stoplight Elements, pinned. Loaded by the browser, not bundled in conduit -->
+  <script src="https://unpkg.com/@stoplight/elements@9.0.29/web-components.min.js"></script>
+  <link rel="stylesheet" href="https://unpkg.com/@stoplight/elements@9.0.29/styles.min.css">
+  <style>
+    html, body { margin: 0; height: 100%; }
+  </style>
+</head>
+<body>
+  <elements-api
+    apiDescriptionUrl="openapi.yaml"
+    router="hash"
+    layout="sidebar"
+    tryItCredentialsPolicy="omit"
+  ></elements-api>
+</body>
+</html>

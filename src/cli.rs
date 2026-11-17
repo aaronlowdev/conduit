@@ -7,7 +7,7 @@ pub enum KeypairType {
     X448,
 }
 
-const VERSION: &str = match option_env!("VERGEN_GIT_SEMVER_LIGHTWEIGHT") {
+pub(crate) const VERSION: &str = match option_env!("VERGEN_GIT_SEMVER_LIGHTWEIGHT") {
     Some(v) => v,
     None => env!("VERGEN_BUILD_SEMVER"),
 };

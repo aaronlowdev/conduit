@@ -1,0 +1,16 @@
+# Client with the management API enabled. See `docs/apis.md`.
+#
+# The client's API only manages this client. A service added on the server
+# must also be added here, with the same name and token.
+
+[client]
+remote_addr = "localhost:2333"
+default_token = "123"
+
+[client.api]
+bind_addr = "127.0.0.1:7071"
+token = "change-me"
+# `persist` is off: services added through the API are lost on restart
+
+[client.services.foo1]
+local_addr = "127.0.0.1:80"

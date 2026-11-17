@@ -8,7 +8,8 @@ A reverse proxy for NAT traversal.
 - TOML configuration (see `examples/`)
 - transports: `tcp`, `tls`, `noise`, `websocket`
 - TCP and UDP services, proxies, and config hot-reload
-- cargo features: `server`, `client`, `tls`, `noise`, `websocket`, `hot-reload`, `embedded`, `console`
+- HTTP management API (see `docs/apis.md`)
+- cargo features: `server`, `client`, `tls`, `noise`, `websocket`, `hot-reload`, `api`, `embedded`, `console`
 
 ## Build
 

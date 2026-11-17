@@ -2,14 +2,18 @@ use crate::{
     Config,
     config::{ClientConfig, ClientServiceConfig, ServerConfig, ServerServiceConfig},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{
     collections::HashMap,
-    env,
     path::{Path, PathBuf},
 };
 use tokio::sync::{broadcast, mpsc};
-use tracing::{error, info, instrument};
+use tracing::error;
+
+#[cfg(feature = "hot-reload")]
+use std::env;
+#[cfg(feature = "hot-reload")]
+use tracing::{info, instrument};
 
 #[cfg(feature = "hot-reload")]
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -25,12 +29,16 @@ pub enum ConfigChange {
 pub enum ClientServiceChange {
     Add(ClientServiceConfig),
     Delete(String),
+    /// Restart the control channel now, skipping the retry backoff
+    Reconnect(ClientServiceConfig),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum ServerServiceChange {
     Add(ServerServiceConfig),
     Delete(String),
+    /// Drop the control channel so that the client must handshake again
+    Reconnect(String),
 }
 
 trait InstanceConfig: Clone {
@@ -44,13 +52,16 @@ trait InstanceConfig: Clone {
 impl InstanceConfig for ServerConfig {
     type ServiceConfig = ServerServiceConfig;
     fn equal_without_service(&self, rhs: &Self) -> bool {
+        // The API is reconfigured by the config manager without restarting the instance
         let left = ServerConfig {
             services: Default::default(),
+            api: None,
             ..self.clone()
         };
 
         let right = ServerConfig {
             services: Default::default(),
+            api: None,
             ..rhs.clone()
         };
 
@@ -70,13 +81,16 @@ impl InstanceConfig for ServerConfig {
 impl InstanceConfig for ClientConfig {
     type ServiceConfig = ClientServiceConfig;
     fn equal_without_service(&self, rhs: &Self) -> bool {
+        // The API is reconfigured by the config manager without restarting the instance
         let left = ClientConfig {
             services: Default::default(),
+            api: None,
             ..self.clone()
         };
 
         let right = ClientConfig {
             services: Default::default(),
+            api: None,
             ..rhs.clone()
         };
 
@@ -93,29 +107,20 @@ impl InstanceConfig for ClientConfig {
     }
 }
 
-pub struct ConfigWatcherHandle {
-    pub event_rx: mpsc::UnboundedReceiver<ConfigChange>,
-}
-
-impl ConfigWatcherHandle {
-    pub async fn new(path: &Path, shutdown_rx: broadcast::Receiver<bool>) -> Result<Self> {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let origin_cfg = Config::from_file(path).await?;
-
-        // Initial start
-        event_tx
-            .send(ConfigChange::General(Box::new(origin_cfg.clone())))
-            .unwrap();
-
-        tokio::spawn(config_watcher(
-            path.to_owned(),
-            shutdown_rx,
-            event_tx,
-            origin_cfg,
-        ));
-
-        Ok(ConfigWatcherHandle { event_rx })
-    }
+/// Watch the config file. A message is sent on every modification of it.
+/// Reading and diffing the file is up to the receiver (see `manager`).
+pub fn watch_config_file(
+    path: &Path,
+    shutdown_rx: broadcast::Receiver<bool>,
+) -> mpsc::UnboundedReceiver<()> {
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let path = path.to_owned();
+    tokio::spawn(async move {
+        if let Err(e) = config_watcher(path, shutdown_rx, event_tx).await {
+            error!("{:#}", e);
+        }
+    });
+    event_rx
 }
 
 // Fake config watcher when compiling without `notify`
@@ -123,8 +128,7 @@ impl ConfigWatcherHandle {
 async fn config_watcher(
     _path: PathBuf,
     mut shutdown_rx: broadcast::Receiver<bool>,
-    _event_tx: mpsc::UnboundedSender<ConfigChange>,
-    _old: Config,
+    _event_tx: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
     // Do nothing except waiting for ctrl-c
     let _ = shutdown_rx.recv().await;
@@ -132,12 +136,11 @@ async fn config_watcher(
 }
 
 #[cfg(feature = "hot-reload")]
-#[instrument(skip(shutdown_rx, event_tx, old))]
+#[instrument(skip(shutdown_rx, event_tx))]
 async fn config_watcher(
     path: PathBuf,
     mut shutdown_rx: broadcast::Receiver<bool>,
-    event_tx: mpsc::UnboundedSender<ConfigChange>,
-    mut old: Config,
+    event_tx: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
     let (fevent_tx, mut fevent_rx) = mpsc::unbounded_channel();
     let path = if path.is_absolute() {
@@ -170,22 +173,9 @@ async fn config_watcher(
           e = fevent_rx.recv() => {
             match e {
               Some(_) => {
-                    info!("Rescan the configuration");
-                    let new = match Config::from_file(&path).await.with_context(|| "The changed configuration is invalid. Ignored") {
-                      Ok(v) => v,
-                      Err(e) => {
-                        error!("{:#}", e);
-                        // If the config is invalid, just ignore it
-                        continue;
-                      }
-                    };
-
-                    let events = calculate_events(&old, &new).into_iter().flatten();
-                    for event in events {
-                        event_tx.send(event)?;
-                    }
-
-                    old = new;
+                  if event_tx.send(()).is_err() {
+                      break;
+                  }
               },
               None => break
             }
@@ -199,7 +189,7 @@ async fn config_watcher(
     Ok(())
 }
 
-fn calculate_events(old: &Config, new: &Config) -> Option<Vec<ConfigChange>> {
+pub fn calculate_events(old: &Config, new: &Config) -> Option<Vec<ConfigChange>> {
     if old == new {
         return None;
     }
@@ -396,10 +386,12 @@ mod test {
                     ConfigChange::ServerChange(sc) => match sc {
                         ServerServiceChange::Add(c) => "s_add_".to_owned() + &c.name,
                         ServerServiceChange::Delete(s) => "s_del_".to_owned() + s,
+                        ServerServiceChange::Reconnect(s) => "s_rec_".to_owned() + s,
                     },
                     ConfigChange::ClientChange(sc) => match sc {
                         ClientServiceChange::Add(c) => "c_add_".to_owned() + &c.name,
                         ClientServiceChange::Delete(s) => "c_del_".to_owned() + s,
+                        ClientServiceChange::Reconnect(c) => "c_rec_".to_owned() + &c.name,
                     },
                 }
             };

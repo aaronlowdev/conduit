@@ -4,9 +4,14 @@ mod config;
 mod config_watcher;
 mod constants;
 mod helper;
+mod manager;
 mod multi_map;
 mod protocol;
+mod status;
 mod transport;
+
+#[cfg(feature = "api")]
+mod api;
 
 pub use cli::Cli;
 use cli::KeypairType;
@@ -14,8 +19,8 @@ pub use config::Config;
 pub use constants::UDP_BUFFER_SIZE;
 
 use anyhow::Result;
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
-use tracing::{debug, info};
 
 #[cfg(feature = "client")]
 mod client;
@@ -27,7 +32,8 @@ mod server;
 #[cfg(feature = "server")]
 use server::run_server;
 
-use crate::config_watcher::{ConfigChange, ConfigWatcherHandle};
+use crate::config_watcher::ConfigChange;
+use crate::status::StatusStore;
 
 #[cfg(feature = "noise")]
 const DEFAULT_CURVE: KeypairType = KeypairType::X25519;
@@ -73,79 +79,36 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
     // Raise `nofile` limit on linux and mac
     let _ = fdlimit::raise_fd_limit();
 
-    // Spawn a config watcher. The watcher will send a initial signal to start the instance with a config
-    let config_path = args.config_path.as_ref().unwrap();
-    let mut cfg_watcher = ConfigWatcherHandle::new(config_path, shutdown_rx).await?;
-
-    // shutdown_tx owns the instance
-    let (shutdown_tx, _) = broadcast::channel(1);
-
-    // (The join handle of the last instance, The service update channel sender)
-    let mut last_instance: Option<(tokio::task::JoinHandle<_>, mpsc::Sender<ConfigChange>)> = None;
-
-    while let Some(e) = cfg_watcher.event_rx.recv().await {
-        match e {
-            ConfigChange::General(config) => {
-                if let Some((i, _)) = last_instance {
-                    info!("General configuration change detected. Restarting...");
-                    shutdown_tx.send(true)?;
-                    i.await?;
-                }
-
-                debug!("{:?}", config);
-
-                let (service_update_tx, service_update_rx) = mpsc::channel(1024);
-
-                last_instance = Some((
-                    tokio::spawn(run_instance(
-                        *config,
-                        args.clone(),
-                        shutdown_tx.subscribe(),
-                        service_update_rx,
-                    )),
-                    service_update_tx,
-                ));
-            }
-            ev => {
-                info!("Service change detected. {:?}", ev);
-                if let Some((_, service_update_tx)) = &last_instance {
-                    let _ = service_update_tx.send(ev).await;
-                }
-            }
-        }
-    }
-
-    let _ = shutdown_tx.send(true);
-
-    Ok(())
+    manager::run(args, shutdown_rx).await
 }
 
 #[allow(unused_variables)]
 async fn run_instance(
     config: Config,
-    args: Cli,
+    mode: RunMode,
     shutdown_rx: broadcast::Receiver<bool>,
     service_update: mpsc::Receiver<ConfigChange>,
+    status: Arc<StatusStore>,
 ) {
-    let ret: Result<()> = match determine_run_mode(&config, &args) {
+    let ret: Result<()> = match mode {
         RunMode::Undetermine => panic!("Cannot determine running as a server or a client"),
         RunMode::Client => {
             #[cfg(not(feature = "client"))]
             crate::helper::feature_not_compile("client");
             #[cfg(feature = "client")]
-            run_client(config, shutdown_rx, service_update).await
+            run_client(config, shutdown_rx, service_update, status).await
         }
         RunMode::Server => {
             #[cfg(not(feature = "server"))]
             crate::helper::feature_not_compile("server");
             #[cfg(feature = "server")]
-            run_server(config, shutdown_rx, service_update).await
+            run_server(config, shutdown_rx, service_update, status).await
         }
     };
     ret.unwrap();
 }
 
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
 enum RunMode {
     Server,
     Client,

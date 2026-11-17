@@ -7,12 +7,14 @@ use crate::protocol::{
     self, Ack, Auth, CURRENT_PROTO_VERSION, ControlChannelCmd, DataChannelCmd, HASH_WIDTH_IN_BYTES,
     UdpTraffic, read_ack, read_control_cmd, read_data_cmd, read_hello,
 };
+use crate::status::{ServiceState, StatusStore};
 use crate::transport::{AddrMaybeCached, SocketOpts, TcpTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::SystemTime;
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
@@ -33,6 +35,7 @@ pub async fn run_client(
     config: Config,
     shutdown_rx: broadcast::Receiver<bool>,
     update_rx: mpsc::Receiver<ConfigChange>,
+    status: Arc<StatusStore>,
 ) -> Result<()> {
     let config = config.client.ok_or_else(|| {
         anyhow!(
@@ -42,13 +45,13 @@ pub async fn run_client(
 
     match config.transport.transport_type {
         TransportType::Tcp => {
-            let mut client = Client::<TcpTransport>::from(config).await?;
+            let mut client = Client::<TcpTransport>::from(config, status).await?;
             client.run(shutdown_rx, update_rx).await
         }
         TransportType::Tls => {
             #[cfg(feature = "tls")]
             {
-                let mut client = Client::<TlsTransport>::from(config).await?;
+                let mut client = Client::<TlsTransport>::from(config, status).await?;
                 client.run(shutdown_rx, update_rx).await
             }
             #[cfg(not(feature = "tls"))]
@@ -57,7 +60,7 @@ pub async fn run_client(
         TransportType::Noise => {
             #[cfg(feature = "noise")]
             {
-                let mut client = Client::<NoiseTransport>::from(config).await?;
+                let mut client = Client::<NoiseTransport>::from(config, status).await?;
                 client.run(shutdown_rx, update_rx).await
             }
             #[cfg(not(feature = "noise"))]
@@ -66,7 +69,7 @@ pub async fn run_client(
         TransportType::Websocket => {
             #[cfg(feature = "websocket")]
             {
-                let mut client = Client::<WebsocketTransport>::from(config).await?;
+                let mut client = Client::<WebsocketTransport>::from(config, status).await?;
                 client.run(shutdown_rx, update_rx).await
             }
             #[cfg(not(feature = "websocket"))]
@@ -83,17 +86,19 @@ struct Client<T: Transport> {
     config: ClientConfig,
     service_handles: HashMap<String, ControlChannelHandle>,
     transport: Arc<T>,
+    status: Arc<StatusStore>,
 }
 
 impl<T: 'static + Transport> Client<T> {
     // Create a Client from `[client]` config block
-    async fn from(config: ClientConfig) -> Result<Client<T>> {
+    async fn from(config: ClientConfig, status: Arc<StatusStore>) -> Result<Client<T>> {
         let transport =
             Arc::new(T::new(&config.transport).with_context(|| "Failed to create the transport")?);
         Ok(Client {
             config,
             service_handles: HashMap::new(),
             transport,
+            status,
         })
     }
 
@@ -110,6 +115,7 @@ impl<T: 'static + Transport> Client<T> {
                 self.config.remote_addr.clone(),
                 self.transport.clone(),
                 self.config.heartbeat_timeout,
+                self.status.clone(),
             );
             self.service_handles.insert(name.clone(), handle);
         }
@@ -145,18 +151,21 @@ impl<T: 'static + Transport> Client<T> {
     async fn handle_hot_reload(&mut self, e: ConfigChange) {
         match e {
             ConfigChange::ClientChange(client_change) => match client_change {
-                ClientServiceChange::Add(cfg) => {
+                // Replacing the handle drops the previous control channel
+                ClientServiceChange::Add(cfg) | ClientServiceChange::Reconnect(cfg) => {
                     let name = cfg.name.clone();
                     let handle = ControlChannelHandle::new(
                         cfg,
                         self.config.remote_addr.clone(),
                         self.transport.clone(),
                         self.config.heartbeat_timeout,
+                        self.status.clone(),
                     );
                     let _ = self.service_handles.insert(name, handle);
                 }
                 ClientServiceChange::Delete(s) => {
                     let _ = self.service_handles.remove(&s);
+                    self.status.remove(&s);
                 }
             },
             ignored => warn!("Ignored {:?} since running as a client", ignored),
@@ -389,6 +398,8 @@ struct ControlChannel<T: Transport> {
     remote_addr: String,                // `client.remote_addr`
     transport: Arc<T>,                  // Wrapper around the transport layer
     heartbeat_timeout: u64,             // Application layer heartbeat timeout in secs
+    status: Arc<StatusStore>,           // Live state, read by the management API
+    status_id: u64,                     // Id of this control channel in `status`
 }
 
 // Handle of a control channel
@@ -449,6 +460,13 @@ impl<T: 'static + Transport> ControlChannel<T> {
 
         // Channel ready
         info!("Control channel established");
+        self.status.update(
+            &self.service.name,
+            self.status_id,
+            ServiceState::Connected,
+            None,
+            None,
+        );
 
         // Socket options for the data channel
         let socket_opts = SocketOpts::from_client_cfg(&self.service);
@@ -498,8 +516,11 @@ impl ControlChannelHandle {
         remote_addr: String,
         transport: Arc<T>,
         heartbeat_timeout: u64,
+        status: Arc<StatusStore>,
     ) -> ControlChannelHandle {
         let digest = protocol::digest(service.name.as_bytes());
+        let status_id = StatusStore::next_id();
+        status.begin(&service.name, status_id, ServiceState::Connecting, None);
 
         info!("Starting {}", hex::encode(digest));
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -513,6 +534,8 @@ impl ControlChannelHandle {
             remote_addr,
             transport,
             heartbeat_timeout,
+            status,
+            status_id,
         };
 
         tokio::spawn(
@@ -535,7 +558,21 @@ impl ControlChannelHandle {
 
                     if let Some(duration) = retry_backoff.next_backoff() {
                         error!("{:#}. Retry in {:?}...", err, duration);
+                        s.status.update(
+                            &s.service.name,
+                            s.status_id,
+                            ServiceState::Retrying,
+                            Some(format!("{:#}", err)),
+                            Some(SystemTime::now() + duration),
+                        );
                         time::sleep(duration).await;
+                        s.status.update(
+                            &s.service.name,
+                            s.status_id,
+                            ServiceState::Connecting,
+                            None,
+                            None,
+                        );
                     } else {
                         // Should never reach
                         panic!("{:#}. Break", err);

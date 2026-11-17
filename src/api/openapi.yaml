@@ -1,0 +1,796 @@
+openapi: 3.1.0
+info:
+  title: conduit management API
+  version: "1"
+  description: |
+    Inspect and manage a running conduit server or client.
+
+    **The API is per process.** A server's API manages the server, a client's API
+    manages that client. A tunnel needs the service on both ends, with the same
+    name and token: call `PUT /v1/services/{name}` on the server and on the client.
+
+    Every endpoint except `/v1/health`, `/v1/apidoc` and `/v1/openapi.yaml` needs
+    `Authorization: Bearer <token>`, where the token is `api.token` in the config.
+
+    Responses that return config carry the config revision as their `ETag`. Send it
+    back as `If-Match` on `PUT` or `DELETE` to fail with `409 conflict` instead of
+    overwriting a change made in the meantime.
+
+    Secrets (service tokens, passwords, private keys, the API token) are never
+    returned. Their presence is reported as `*_set: true`.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: /
+    description: This conduit instance
+
+security:
+  - bearer: []
+
+tags:
+  - name: Instance
+    description: Health, version and configuration of the instance
+  - name: Services
+    description: Services of the instance and the state of their tunnels
+  - name: Diagnostics
+    description: Debugging help (server only)
+  - name: Documentation
+    description: This documentation
+
+paths:
+  /v1/health:
+    get:
+      tags: [Instance]
+      operationId: getHealth
+      summary: Liveness
+      description: Needs no token.
+      security: []
+      responses:
+        "200":
+          description: The instance is running
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example: { status: ok }
+        "503":
+          description: The instance is restarting after a general config change
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example: { status: restarting }
+
+  /v1/info:
+    get:
+      tags: [Instance]
+      operationId: getInfo
+      summary: Version, mode, uptime and transport
+      responses:
+        "200":
+          description: Instance information
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Info"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/config:
+    get:
+      tags: [Instance]
+      operationId: getConfig
+      summary: Effective config, secrets masked
+      description: |
+        The `[server]` or `[client]` section in effect, with defaults filled in
+        and per-service tokens resolved from `default_token`.
+      responses:
+        "200":
+          description: The effective config of the running mode
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ServerConfig"
+                  - $ref: "#/components/schemas/ClientConfig"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/reload:
+    post:
+      tags: [Instance]
+      operationId: reload
+      summary: Re-read the config file now
+      description: |
+        Applies the file exactly like the file watcher does: service-only changes
+        are applied live, anything else restarts the instance. Works even in
+        builds without the `hot-reload` feature.
+      responses:
+        "200":
+          description: The file was applied (possibly with no changes)
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReloadSummary"
+        "400":
+          description: The file is invalid. The running config is unchanged
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/Restarting"
+
+  /v1/services:
+    get:
+      tags: [Services]
+      operationId: listServices
+      summary: List services with live status
+      responses:
+        "200":
+          description: All services, sorted by name
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [services]
+                properties:
+                  services:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Service"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/services/{name}:
+    parameters:
+      - $ref: "#/components/parameters/ServiceName"
+    get:
+      tags: [Services]
+      operationId: getService
+      summary: One service with live status
+      responses:
+        "200":
+          description: The service
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Service"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ServiceNotFound"
+    put:
+      tags: [Services]
+      operationId: putService
+      summary: Create or replace a service
+      description: |
+        The body is the service's TOML table as JSON. The name comes from the path.
+        Send the server shape to a server and the client shape to a client.
+
+        Replacing a service briefly disconnects its tunnel. Sending the current
+        config again changes nothing and returns `200`.
+
+        With `api.persist = true` the change is also written to the config file.
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/ServerServiceInput"
+                - $ref: "#/components/schemas/ClientServiceInput"
+            examples:
+              server:
+                summary: On a server
+                value: { bind_addr: "0.0.0.0:2222" }
+              client:
+                summary: On a client
+                value: { local_addr: "127.0.0.1:22" }
+      responses:
+        "200":
+          description: Replaced, or unchanged
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Service"
+        "201":
+          description: Created
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Service"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: |
+            `conflict`: `If-Match` doesn't match the current revision.
+            `bind_addr_in_use`: another server service uses the same `bind_addr`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: The body is larger than 64 KiB
+        "500":
+          $ref: "#/components/responses/PersistFailed"
+        "503":
+          $ref: "#/components/responses/Restarting"
+    delete:
+      tags: [Services]
+      operationId: deleteService
+      summary: Remove a service
+      description: |
+        A server stops listening on the service's `bind_addr`; a client closes the
+        tunnel. With `api.persist = true` the service is also removed from the file.
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "204":
+          description: Removed
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ServiceNotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/PersistFailed"
+        "503":
+          $ref: "#/components/responses/Restarting"
+
+  /v1/services/{name}/reconnect:
+    parameters:
+      - $ref: "#/components/parameters/ServiceName"
+    post:
+      tags: [Services]
+      operationId: reconnectService
+      summary: Force the tunnel to reconnect
+      description: |
+        Server: drops the control channel, so the client must handshake again.
+        Client: restarts the control channel now, skipping the retry backoff.
+        Useful after changing a token on both ends.
+      responses:
+        "202":
+          description: Reconnect started
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ServiceNotFound"
+        "503":
+          $ref: "#/components/responses/Restarting"
+
+  /v1/rejected:
+    get:
+      tags: [Diagnostics]
+      operationId: listRejected
+      summary: Recent failed control-channel handshakes (server only)
+      description: |
+        Helps debug name or token mismatches between client and server configs.
+
+        The server never learns the name of an unknown service: the client sends
+        only `SHA256(name)`. To find which name was meant, hash the candidates
+        (`printf %s ssh | sha256sum`) and compare with `service_digest`.
+
+        Entries are grouped by reason, digest and peer IP, kept in memory only
+        (at most 256), and sorted by `last_seen`, newest first.
+      parameters:
+        - name: reason
+          in: query
+          schema:
+            $ref: "#/components/schemas/RejectReason"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 100
+      responses:
+        "200":
+          description: Rejected handshakes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rejected]
+                properties:
+                  rejected:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Rejection"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not available on a client
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    delete:
+      tags: [Diagnostics]
+      operationId: clearRejected
+      summary: Clear the rejected-handshake table (server only)
+      responses:
+        "204":
+          description: Cleared
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not available on a client
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/apidoc:
+    get:
+      tags: [Documentation]
+      operationId: getApiDoc
+      summary: This documentation, rendered by Stoplight Elements
+      description: |
+        Needs no token. The page loads Stoplight Elements from unpkg.com, so the
+        browser viewing it needs internet access.
+      security: []
+      responses:
+        "200":
+          description: HTML page
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /v1/openapi.yaml:
+    get:
+      tags: [Documentation]
+      operationId: getOpenApi
+      summary: This OpenAPI document
+      description: Needs no token.
+      security: []
+      responses:
+        "200":
+          description: OpenAPI 3.1 document
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: The `api.token` from the `[server.api]` or `[client.api]` config
+
+  headers:
+    ETag:
+      description: The config revision, e.g. `"7"`
+      schema:
+        type: string
+
+  parameters:
+    ServiceName:
+      name: name
+      in: path
+      required: true
+      description: The service name, as in `[server.services.<name>]`
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: |
+        Apply only if the config revision is still this one, e.g. `"7"` (from an
+        `ETag`). `*` or no header applies whatever the revision.
+      schema:
+        type: string
+
+  responses:
+    Unauthorized:
+      description: Missing or wrong bearer token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: { code: unauthorized, message: Missing or wrong bearer token }
+    InvalidRequest:
+      description: Malformed JSON, unknown fields or failed validation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: { code: invalid_request, message: "Invalid service: unknown field `name`" }
+    ServiceNotFound:
+      description: No service with that name
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: { code: service_not_found, message: "No service named 'ssh'" }
+    Conflict:
+      description: "`If-Match` doesn't match the current config revision"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: { code: conflict, message: The config revision is 8, not 7. Fetch it again and retry }
+    PersistFailed:
+      description: |
+        The change is applied in memory but writing the config file failed. The
+        next reload of the file will revert it.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Restarting:
+      description: The instance is restarting or shutting down
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - invalid_request
+                - unauthorized
+                - service_not_found
+                - not_found
+                - conflict
+                - bind_addr_in_use
+                - persist_failed
+                - restarting
+            message:
+              type: string
+
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, restarting]
+
+    Mode:
+      type: string
+      enum: [server, client]
+
+    TransportType:
+      type: string
+      enum: [tcp, tls, noise, websocket]
+
+    ServiceType:
+      type: string
+      enum: [tcp, udp]
+      default: tcp
+
+    Timestamp:
+      type: integer
+      minimum: 0
+      description: Unix time in seconds, e.g. `1794902400` (2026-11-17T08:00:00Z)
+
+    Info:
+      type: object
+      required: [version, mode, started_at, uptime_secs, config_path, config_revision, persist, features]
+      properties:
+        version:
+          type: string
+        mode:
+          $ref: "#/components/schemas/Mode"
+        started_at:
+          $ref: "#/components/schemas/Timestamp"
+        uptime_secs:
+          type: integer
+        config_path:
+          type: string
+        config_revision:
+          type: integer
+          description: Increases on every applied config change
+        persist:
+          type: boolean
+          description: Whether service changes are written to the config file
+        transport:
+          $ref: "#/components/schemas/TransportType"
+        bind_addr:
+          type: string
+          description: Server only
+        remote_addr:
+          type: string
+          description: Client only
+        features:
+          type: array
+          items:
+            type: string
+          description: Cargo features conduit was built with
+      example:
+        version: 0.1.0
+        mode: server
+        started_at: 1794902400
+        uptime_secs: 3600
+        config_path: /etc/conduit/server.toml
+        config_revision: 7
+        persist: false
+        transport: noise
+        bind_addr: "0.0.0.0:2333"
+        features: [server, client, noise, hot-reload, api]
+
+    ReloadSummary:
+      type: object
+      required: [restarted, services_added, services_removed, services_updated, config_revision]
+      properties:
+        restarted:
+          type: boolean
+          description: True if a non-service change restarted the instance
+        services_added:
+          type: array
+          items: { type: string }
+        services_removed:
+          type: array
+          items: { type: string }
+        services_updated:
+          type: array
+          items: { type: string }
+        config_revision:
+          type: integer
+
+    ServerServiceInput:
+      title: Server service
+      type: object
+      additionalProperties: false
+      required: [bind_addr]
+      properties:
+        type:
+          $ref: "#/components/schemas/ServiceType"
+        bind_addr:
+          type: string
+          description: Where the service is exposed, e.g. `0.0.0.0:2222`. Must be unique
+        token:
+          type: string
+          description: Defaults to `server.default_token`
+          writeOnly: true
+        nodelay:
+          type: boolean
+
+    ClientServiceInput:
+      title: Client service
+      type: object
+      additionalProperties: false
+      required: [local_addr]
+      properties:
+        type:
+          $ref: "#/components/schemas/ServiceType"
+        local_addr:
+          type: string
+          description: The local service to forward, e.g. `127.0.0.1:22`
+        token:
+          type: string
+          description: Defaults to `client.default_token`
+          writeOnly: true
+        nodelay:
+          type: boolean
+        retry_interval:
+          type: integer
+          description: Seconds. Defaults to `client.retry_interval`
+
+    ServerServiceConfig:
+      title: Server service
+      type: object
+      required: [type, bind_addr, nodelay, token_set]
+      properties:
+        type:
+          $ref: "#/components/schemas/ServiceType"
+        bind_addr:
+          type: string
+        nodelay:
+          type: [boolean, "null"]
+        token_set:
+          type: boolean
+
+    ClientServiceConfig:
+      title: Client service
+      type: object
+      required: [type, local_addr, nodelay, retry_interval, token_set]
+      properties:
+        type:
+          $ref: "#/components/schemas/ServiceType"
+        local_addr:
+          type: string
+        nodelay:
+          type: [boolean, "null"]
+        retry_interval:
+          type: [integer, "null"]
+        token_set:
+          type: boolean
+
+    ServiceStatus:
+      type: object
+      required: [state, since]
+      properties:
+        state:
+          type: string
+          enum: [waiting, connecting, connected, retrying]
+          description: |
+            Server: `waiting` (no client) or `connected`.
+            Client: `connecting`, `connected` or `retrying`.
+        since:
+          oneOf:
+            - $ref: "#/components/schemas/Timestamp"
+            - type: "null"
+        peer_addr:
+          type: [string, "null"]
+          description: Server only. Address of the client's control channel
+        last_error:
+          type: [string, "null"]
+          description: Client, `retrying` only
+        next_retry_at:
+          oneOf:
+            - $ref: "#/components/schemas/Timestamp"
+            - type: "null"
+          description: Client, `retrying` only
+
+    Service:
+      type: object
+      required: [name, config, status]
+      properties:
+        name:
+          type: string
+        config:
+          oneOf:
+            - $ref: "#/components/schemas/ServerServiceConfig"
+            - $ref: "#/components/schemas/ClientServiceConfig"
+        status:
+          $ref: "#/components/schemas/ServiceStatus"
+      example:
+        name: ssh
+        config: { type: tcp, bind_addr: "0.0.0.0:2222", nodelay: null, token_set: true }
+        status: { state: connected, since: 1794902472, peer_addr: "203.0.113.5:51834" }
+
+    TransportConfig:
+      type: object
+      required: [type, tcp]
+      properties:
+        type:
+          $ref: "#/components/schemas/TransportType"
+        tcp:
+          type: object
+          properties:
+            nodelay: { type: boolean }
+            keepalive_secs: { type: integer }
+            keepalive_interval: { type: integer }
+            proxy:
+              type: [string, "null"]
+              description: Proxy URL with its password removed
+            proxy_password_set: { type: boolean }
+        tls:
+          type: object
+          properties:
+            hostname: { type: [string, "null"] }
+            trusted_root: { type: [string, "null"] }
+            pkcs12: { type: [string, "null"] }
+            pkcs12_password_set: { type: boolean }
+        noise:
+          type: object
+          properties:
+            pattern: { type: string }
+            local_private_key_set: { type: boolean }
+            remote_public_key: { type: [string, "null"] }
+        websocket:
+          type: object
+          properties:
+            tls: { type: boolean }
+
+    ApiConfig:
+      type: [object, "null"]
+      properties:
+        bind_addr: { type: string }
+        persist: { type: boolean }
+        token_set: { type: boolean }
+
+    ServerConfig:
+      title: Server config
+      type: object
+      properties:
+        bind_addr: { type: string }
+        default_token_set: { type: boolean }
+        heartbeat_interval: { type: integer }
+        transport:
+          $ref: "#/components/schemas/TransportConfig"
+        api:
+          $ref: "#/components/schemas/ApiConfig"
+        services:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ServerServiceConfig"
+
+    ClientConfig:
+      title: Client config
+      type: object
+      properties:
+        remote_addr: { type: string }
+        default_token_set: { type: boolean }
+        heartbeat_timeout: { type: integer }
+        retry_interval: { type: integer }
+        transport:
+          $ref: "#/components/schemas/TransportConfig"
+        api:
+          $ref: "#/components/schemas/ApiConfig"
+        services:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ClientServiceConfig"
+
+    RejectReason:
+      type: string
+      enum: [unknown_service, auth_failed]
+      description: |
+        `unknown_service`: no service with that name digest.
+        `auth_failed`: the service exists but the token is wrong.
+
+    Rejection:
+      type: object
+      required: [reason, service_digest, service_name, peer_addr, count, first_seen, last_seen]
+      properties:
+        reason:
+          $ref: "#/components/schemas/RejectReason"
+        service_digest:
+          type: string
+          description: Hex SHA-256 of the service name the client asked for
+        service_name:
+          type: [string, "null"]
+          description: Known only for `auth_failed`
+        peer_addr:
+          type: string
+        count:
+          type: integer
+        first_seen:
+          $ref: "#/components/schemas/Timestamp"
+        last_seen:
+          $ref: "#/components/schemas/Timestamp"

@@ -1,0 +1,16 @@
+# Server with the management API enabled. See `docs/apis.md`.
+#
+# Services can be defined here as usual, or added at runtime with
+# `PUT /v1/services/{name}`. See README.md in this directory.
+
+[server]
+bind_addr = "0.0.0.0:2333"
+default_token = "123"
+
+[server.api]
+bind_addr = "127.0.0.1:7070" # Loopback only. Reach it remotely through SSH or a VPN
+token = "change-me"          # Sent as `Authorization: Bearer change-me`
+persist = true               # Save API changes to this file. Needs write access to it and its directory
+
+[server.services.foo1]
+bind_addr = "0.0.0.0:5202"

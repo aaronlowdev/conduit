@@ -188,6 +188,16 @@ pub struct TransportConfig {
     pub websocket: Option<WebsocketConfig>,
 }
 
+/// `[server.api]` / `[client.api]`: the management API. See `docs/apis.md`
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ApiConfig {
+    pub bind_addr: String,
+    pub token: MaskedString,
+    #[serde(default)]
+    pub persist: bool,
+}
+
 fn default_heartbeat_timeout() -> u64 {
     DEFAULT_HEARTBEAT_TIMEOUT_SECS
 }
@@ -208,6 +218,7 @@ pub struct ClientConfig {
     pub heartbeat_timeout: u64,
     #[serde(default = "default_client_retry_interval")]
     pub retry_interval: u64,
+    pub api: Option<ApiConfig>,
 }
 
 fn default_heartbeat_interval() -> u64 {
@@ -224,6 +235,7 @@ pub struct ServerConfig {
     pub transport: TransportConfig,
     #[serde(default = "default_heartbeat_interval")]
     pub heartbeat_interval: u64,
+    pub api: Option<ApiConfig>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
@@ -265,6 +277,7 @@ impl Config {
         }
 
         Config::validate_transport_config(&server.transport, true)?;
+        Config::validate_api_config(server.api.as_ref(), "server")?;
 
         Ok(())
     }
@@ -285,7 +298,25 @@ impl Config {
         }
 
         Config::validate_transport_config(&client.transport, false)?;
+        Config::validate_api_config(client.api.as_ref(), "client")?;
 
+        Ok(())
+    }
+
+    fn validate_api_config(api: Option<&ApiConfig>, section: &str) -> Result<()> {
+        let Some(api) = api else { return Ok(()) };
+        if cfg!(not(feature = "api")) {
+            bail!(
+                "`[{}.api]` is set, but conduit was built without the `api` feature",
+                section
+            );
+        }
+        if api.bind_addr.is_empty() {
+            bail!("`{}.api.bind_addr` must not be empty", section);
+        }
+        if api.token.is_empty() {
+            bail!("`{}.api.token` must not be empty", section);
+        }
         Ok(())
     }
 

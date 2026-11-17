@@ -9,10 +9,12 @@ use crate::protocol::{
     self, Ack, ControlChannelCmd, DataChannelCmd, HASH_WIDTH_IN_BYTES, Hello, UdpTraffic,
     read_auth, read_hello,
 };
+use crate::status::{RejectReason, ServiceState, StatusStore};
 use crate::transport::{SocketOpts, TcpTransport, Transport};
 use anyhow::{Context, Result, anyhow, bail};
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -41,6 +43,7 @@ pub async fn run_server(
     config: Config,
     shutdown_rx: broadcast::Receiver<bool>,
     update_rx: mpsc::Receiver<ConfigChange>,
+    status: Arc<StatusStore>,
 ) -> Result<()> {
     let config = match config.server {
         Some(config) => config,
@@ -53,13 +56,13 @@ pub async fn run_server(
 
     match config.transport.transport_type {
         TransportType::Tcp => {
-            let mut server = Server::<TcpTransport>::from(config).await?;
+            let mut server = Server::<TcpTransport>::from(config, status).await?;
             server.run(shutdown_rx, update_rx).await?;
         }
         TransportType::Tls => {
             #[cfg(feature = "tls")]
             {
-                let mut server = Server::<TlsTransport>::from(config).await?;
+                let mut server = Server::<TlsTransport>::from(config, status).await?;
                 server.run(shutdown_rx, update_rx).await?;
             }
             #[cfg(not(feature = "tls"))]
@@ -68,7 +71,7 @@ pub async fn run_server(
         TransportType::Noise => {
             #[cfg(feature = "noise")]
             {
-                let mut server = Server::<NoiseTransport>::from(config).await?;
+                let mut server = Server::<NoiseTransport>::from(config, status).await?;
                 server.run(shutdown_rx, update_rx).await?;
             }
             #[cfg(not(feature = "noise"))]
@@ -77,7 +80,7 @@ pub async fn run_server(
         TransportType::Websocket => {
             #[cfg(feature = "websocket")]
             {
-                let mut server = Server::<WebsocketTransport>::from(config).await?;
+                let mut server = Server::<WebsocketTransport>::from(config, status).await?;
                 server.run(shutdown_rx, update_rx).await?;
             }
             #[cfg(not(feature = "websocket"))]
@@ -103,6 +106,8 @@ struct Server<T: Transport> {
     control_channels: Arc<RwLock<ControlChannelMap<T>>>,
     // Wrapper around the transport layer
     transport: Arc<T>,
+    // Live state, read by the management API
+    status: Arc<StatusStore>,
 }
 
 // Generate a hash map of services which is indexed by ServiceDigest
@@ -118,7 +123,7 @@ fn generate_service_hashmap(
 
 impl<T: 'static + Transport> Server<T> {
     // Create a server from `[server]`
-    pub async fn from(config: ServerConfig) -> Result<Server<T>> {
+    pub async fn from(config: ServerConfig, status: Arc<StatusStore>) -> Result<Server<T>> {
         let config = Arc::new(config);
         let services = Arc::new(RwLock::new(generate_service_hashmap(&config)));
         let control_channels = Arc::new(RwLock::new(ControlChannelMap::new()));
@@ -128,6 +133,7 @@ impl<T: 'static + Transport> Server<T> {
             services,
             control_channels,
             transport,
+            status,
         })
     }
 
@@ -187,8 +193,9 @@ impl<T: 'static + Transport> Server<T> {
                                             let services = self.services.clone();
                                             let control_channels = self.control_channels.clone();
                                             let server_config = self.config.clone();
+                                            let status = self.status.clone();
                                             tokio::spawn(async move {
-                                                if let Err(err) = handle_connection(conn, services, control_channels, server_config).await {
+                                                if let Err(err) = handle_connection(conn, addr, services, control_channels, server_config, status).await {
                                                     error!("{:#}", err);
                                                 }
                                             }.instrument(info_span!("connection", %addr)));
@@ -227,6 +234,7 @@ impl<T: 'static + Transport> Server<T> {
             ConfigChange::ServerChange(server_change) => match server_change {
                 ServerServiceChange::Add(cfg) => {
                     let hash = protocol::digest(cfg.name.as_bytes());
+                    self.status.remove(&cfg.name);
                     let mut wg = self.services.write().await;
                     let _ = wg.insert(hash, cfg);
 
@@ -235,10 +243,16 @@ impl<T: 'static + Transport> Server<T> {
                 }
                 ServerServiceChange::Delete(s) => {
                     let hash = protocol::digest(s.as_bytes());
+                    self.status.remove(&s);
                     let _ = self.services.write().await.remove(&hash);
 
                     let mut wg = self.control_channels.write().await;
                     let _ = wg.remove1(&hash);
+                }
+                ServerServiceChange::Reconnect(s) => {
+                    let hash = protocol::digest(s.as_bytes());
+                    self.status.remove(&s);
+                    let _ = self.control_channels.write().await.remove1(&hash);
                 }
             },
             ignored => warn!("Ignored {:?} since running as a server", ignored),
@@ -249,9 +263,11 @@ impl<T: 'static + Transport> Server<T> {
 // Handle connections to `server.bind_addr`
 async fn handle_connection<T: 'static + Transport>(
     mut conn: T::Stream,
+    addr: SocketAddr,
     services: Arc<RwLock<HashMap<ServiceDigest, ServerServiceConfig>>>,
     control_channels: Arc<RwLock<ControlChannelMap<T>>>,
     server_config: Arc<ServerConfig>,
+    status: Arc<StatusStore>,
 ) -> Result<()> {
     // Read hello
     let hello = read_hello(&mut conn).await?;
@@ -259,10 +275,12 @@ async fn handle_connection<T: 'static + Transport>(
         ControlChannelHello(_, service_digest) => {
             do_control_channel_handshake(
                 conn,
+                addr,
                 services,
                 control_channels,
                 service_digest,
                 server_config,
+                status,
             )
             .await?;
         }
@@ -275,10 +293,12 @@ async fn handle_connection<T: 'static + Transport>(
 
 async fn do_control_channel_handshake<T: 'static + Transport>(
     mut conn: T::Stream,
+    addr: SocketAddr,
     services: Arc<RwLock<HashMap<ServiceDigest, ServerServiceConfig>>>,
     control_channels: Arc<RwLock<ControlChannelMap<T>>>,
     service_digest: ServiceDigest,
     server_config: Arc<ServerConfig>,
+    status: Arc<StatusStore>,
 ) -> Result<()> {
     info!("Try to handshake a control channel");
 
@@ -300,6 +320,7 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
     let service_config = match services.read().await.get(&service_digest) {
         Some(v) => v,
         None => {
+            status.record_rejection(RejectReason::UnknownService, service_digest, None, addr);
             conn.write_all(&bincode::serialize(&Ack::ServiceNotExist).unwrap())
                 .await?;
             bail!("No such a service {}", hex::encode(service_digest));
@@ -319,6 +340,12 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
     // Validate
     let session_key = protocol::digest(&concat);
     if session_key != d {
+        status.record_rejection(
+            RejectReason::AuthFailed,
+            service_digest,
+            Some(service_name.clone()),
+            addr,
+        );
         conn.write_all(&bincode::serialize(&Ack::AuthFailed).unwrap())
             .await?;
         debug!(
@@ -347,8 +374,15 @@ async fn do_control_channel_handshake<T: 'static + Transport>(
         conn.flush().await?;
 
         info!(service = %service_config.name, "Control channel established");
-        let handle =
-            ControlChannelHandle::new(conn, service_config, server_config.heartbeat_interval);
+        let id = StatusStore::next_id();
+        status.begin(service_name, id, ServiceState::Connected, Some(addr));
+        let handle = ControlChannelHandle::new(
+            conn,
+            service_config,
+            server_config.heartbeat_interval,
+            status,
+            id,
+        );
 
         // Insert the new handle
         let _ = h.insert(service_digest, session_key, handle);
@@ -402,6 +436,8 @@ where
         conn: T::Stream,
         service: ServerServiceConfig,
         heartbeat_interval: u64,
+        status: Arc<StatusStore>,
+        id: u64,
     ) -> ControlChannelHandle<T> {
         // Create a shutdown channel
         let (shutdown_tx, shutdown_rx) = broadcast::channel::<bool>(1);
@@ -470,11 +506,13 @@ where
         };
 
         // Run the control channel
+        let name = service.name.clone();
         tokio::spawn(
             async move {
                 if let Err(err) = ch.run().await {
                     error!("{:#}", err);
                 }
+                status.end(&name, id);
             }
             .instrument(Span::current()),
         );
